@@ -7,11 +7,16 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { Client, GatewayIntentBits, Events, ChannelType } from "discord.js";
+import { execFile } from "child_process";
+import { promisify } from "util";
+const execFileAsync = promisify(execFile);
 
 // --- Config from environment ---
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const AGENT_NAME = process.env.AGENT_NAME || "Agent";
 const GUILD_ID = process.env.DISCORD_GUILD_ID || ""; // optional: restrict to one server
+const PROJECT_DIR = process.env.PROJECT_DIR || "";        // required for auto-reply
+const AUTO_REPLY = process.env.AUTO_REPLY !== "false";    // default: enabled
 
 if (!DISCORD_TOKEN) {
   console.error("DISCORD_TOKEN environment variable is required");
@@ -64,6 +69,11 @@ discord.on(Events.MessageCreate, (msg) => {
       w.resolve(entry);
     }
     waiters.set(key, []);
+  }
+
+  // Auto-reply: when bot is @mentioned, spawn claude CLI
+  if (AUTO_REPLY && PROJECT_DIR && msg.mentions.has(discord.user.id)) {
+    handleAutoReply(msg);
   }
 });
 
@@ -122,6 +132,96 @@ function formatMessage(m) {
     ? m.createdAt.toISOString()
     : m.createdAt || "";
   return `[${ts}] ${who}: ${m.content}`;
+}
+
+// --- Auto-Reply ---
+
+let autoReplyBusy = false;
+
+function splitMessage(text, limit = 1900) {
+  const chunks = [];
+  let remaining = text;
+  while (remaining.length > 0) {
+    if (remaining.length <= limit) {
+      chunks.push(remaining);
+      break;
+    }
+    // Try to break at a newline within the limit
+    let breakIdx = remaining.lastIndexOf("\n", limit);
+    if (breakIdx <= 0) {
+      // No newline found, break at limit
+      breakIdx = limit;
+    }
+    chunks.push(remaining.slice(0, breakIdx));
+    remaining = remaining.slice(breakIdx).replace(/^\n/, "");
+  }
+  return chunks;
+}
+
+async function handleAutoReply(msg) {
+  if (autoReplyBusy) {
+    await msg.reply("I'm currently processing another request. Please wait a moment and try again.");
+    return;
+  }
+
+  // Strip the @mention to get the raw query
+  const query = msg.content
+    .replace(/<@!?\d+>/g, "")
+    .trim();
+
+  if (!query) {
+    await msg.reply("Please include a question or command after mentioning me.");
+    return;
+  }
+
+  autoReplyBusy = true;
+
+  try {
+    // Show typing indicator
+    await msg.channel.sendTyping();
+    const typingInterval = setInterval(() => {
+      msg.channel.sendTyping().catch(() => {});
+    }, 8000);
+
+    try {
+      const { stdout } = await execFileAsync("claude", [
+        "-p", query,
+        "--strict-mcp-config",
+        "--output-format", "text",
+        "--max-turns", "5",
+        "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(ls:*),Bash(npm:*)",
+        "--cwd", PROJECT_DIR,
+      ], {
+        timeout: 120_000,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, FORCE_COLOR: "0" },
+      });
+
+      clearInterval(typingInterval);
+
+      const response = (stdout || "").trim() || "(no output)";
+      const chunks = splitMessage(response);
+
+      for (let i = 0; i < chunks.length; i++) {
+        if (i === 0) {
+          await msg.reply(chunks[i]);
+        } else {
+          await msg.channel.send(chunks[i]);
+        }
+      }
+    } catch (err) {
+      clearInterval(typingInterval);
+
+      const errMsg = err.killed
+        ? "Request timed out (2 minute limit)."
+        : `Error: ${err.stderr?.slice(0, 200) || err.message}`;
+      await msg.reply(errMsg);
+    }
+  } catch (outerErr) {
+    console.error("Auto-reply error:", outerErr.message);
+  } finally {
+    autoReplyBusy = false;
+  }
 }
 
 // --- MCP Server ---
