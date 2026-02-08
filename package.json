@@ -1,0 +1,17 @@
+{
+  "name": "discord-claude-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that gives Claude CLI tools to read/write Discord — for multi-person agent collaboration",
+  "type": "module",
+  "main": "index.js",
+  "bin": {
+    "discord-claude-mcp": "./index.js"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "discord.js": "^14.18.0"
+  }
+}
